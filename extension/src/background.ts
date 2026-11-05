@@ -1682,6 +1682,8 @@ function commandCdpTimeoutMs(cmd: Command): number | undefined {
  *   is unknown, a blind re-run could double-apply a write.
  */
 function classifyExtensionError(message: string): string | undefined {
+  // 顶层脚本注入失败可能发生在写入之后，必须优先标记为不可重试。
+  if (message.startsWith('SCRIPT_EVALUATION_FAILED:')) return 'script_evaluation_failed';
   if (/Inspected target navigated|Target closed/.test(message)) return 'target_navigated';
   if (/Detached while handling command/.test(message)) return 'detached_mid_command';
   if (/CDP command .* timed out/.test(message)) return 'cdp_timeout';

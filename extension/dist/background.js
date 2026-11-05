@@ -35,6 +35,45 @@ function isDebuggableUrl$1(url) {
   if (!url) return true;
   return url.startsWith("http://") || url.startsWith("https://") || url === "about:blank" || url.startsWith("data:");
 }
+function isForeignExtensionAccessError(error) {
+  return (error instanceof Error ? error.message : String(error)).includes("Cannot access a chrome-extension:// URL of different extension");
+}
+async function evaluateViaScripting(tabId, expression, timeoutMs) {
+  let timer;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url || !/^https?:\/\//.test(tab.url) || tab.pendingUrl && !/^https?:\/\//.test(tab.pendingUrl)) {
+      throw new Error("顶层标签不是可执行脚本的网页");
+    }
+    console.warn(`[opencli] 跨扩展 iframe 阻止调试，使用顶层网页脚本执行（tab=${tabId}）`);
+    const injection = chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "MAIN",
+      // 用结果信封区分脚本抛错与传输错误；失败后绝不再次执行表达式。
+      func: async (source) => {
+        try {
+          return { ok: true, value: await (0, eval)(source) };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+      args: [expression]
+    });
+    const results = await Promise.race([
+      injection,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("顶层网页脚本等待超时，执行结果不明确")), timeoutMs);
+      })
+    ]);
+    const result = results.find((item) => item.frameId === 0)?.result;
+    if (!result || !result.ok) throw new Error(result?.error ?? "未收到顶层网页脚本执行结果");
+    return result.value;
+  } catch (error) {
+    throw new Error(`SCRIPT_EVALUATION_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+}
 async function ensureAttached(tabId, aggressiveRetry = false) {
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -73,6 +112,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
       break;
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
+      if (isForeignExtensionAccessError(e)) break;
       if (attempt < MAX_ATTACH_RETRIES) {
         console.warn(`[opencli] attach attempt ${attempt}/${MAX_ATTACH_RETRIES} failed: ${lastError}, retrying in ${RETRY_DELAY_MS}ms...`);
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
@@ -116,12 +156,19 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
 }
 async function evaluate(tabId, expression, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
   try {
-    await ensureAttached(tabId, aggressiveRetry);
-    const result = await sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true
-    }, timeoutMs);
+    let result;
+    try {
+      await ensureAttached(tabId, aggressiveRetry);
+      result = await sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true
+      }, timeoutMs);
+    } catch (error) {
+      if (!isForeignExtensionAccessError(error)) throw error;
+      attached.delete(tabId);
+      return await evaluateViaScripting(tabId, expression, timeoutMs);
+    }
     if (result.exceptionDetails) {
       const errMsg = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Eval error";
       throw new Error(errMsg);
@@ -1954,6 +2001,7 @@ function commandCdpTimeoutMs(cmd) {
   return void 0;
 }
 function classifyExtensionError(message) {
+  if (message.startsWith("SCRIPT_EVALUATION_FAILED:")) return "script_evaluation_failed";
   if (/Inspected target navigated|Target closed/.test(message)) return "target_navigated";
   if (/Detached while handling command/.test(message)) return "detached_mid_command";
   if (/CDP command .* timed out/.test(message)) return "cdp_timeout";

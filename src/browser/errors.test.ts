@@ -54,6 +54,11 @@ describe('classifyBrowserError', () => {
     }
   });
 
+  it('网页脚本失败的错误码优先于内部可重试错误文本', () => {
+    const error = Object.assign(new Error('SCRIPT_EVALUATION_FAILED: Target closed / no longer exists / attach failed'), { code: 'script_evaluation_failed' });
+    expect(classifyBrowserError(error)).toEqual({ kind: 'non-retryable', retryable: false, delayMs: 0 });
+  });
+
   it('handles non-Error values', () => {
     expect(classifyBrowserError('Extension disconnected').kind).toBe('extension-transient');
     expect(classifyBrowserError(42).kind).toBe('non-retryable');

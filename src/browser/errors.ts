@@ -76,6 +76,8 @@ const ERROR_CODE_ADVICE: Record<string, RetryAdvice> = {
   target_navigated: { kind: 'target-navigation', retryable: true, delayMs: 200 },
   detached_mid_command: { kind: 'non-retryable', retryable: false, delayMs: 0 },
   cdp_timeout: { kind: 'non-retryable', retryable: false, delayMs: 0 },
+  // 网页脚本注入可能已经执行，不能根据内部错误文本自动重放。
+  script_evaluation_failed: { kind: 'non-retryable', retryable: false, delayMs: 0 },
 };
 
 /**

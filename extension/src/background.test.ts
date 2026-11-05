@@ -290,6 +290,18 @@ describe('background tab isolation', () => {
     expect(chrome.tabs.update).not.toHaveBeenCalled();
   });
 
+  it('脚本注入失败即使包含连接错误也返回不可重试错误码', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const executor = await import('./cdp');
+    const spy = vi.spyOn(executor, 'evaluateAsync').mockRejectedValue(new Error('SCRIPT_EVALUATION_FAILED: Target closed; no longer exists'));
+    const mod = await import('./background');
+    const result = await mod.__test__.handleCommand({ id: 'script-failed', action: 'exec', session: 'ikuuu', surface: 'adapter', code: '1' });
+    expect(result).toMatchObject({ ok: false, errorCode: 'script_evaluation_failed' });
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+  });
+
   it('借用窗口中的任务结束后只关闭任务标签，不清空页面或关闭用户窗口', async () => {
     const { chrome } = createChromeMock();
     chrome.windows.getAll.mockResolvedValue([

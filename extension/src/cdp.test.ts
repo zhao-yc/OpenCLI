@@ -25,7 +25,7 @@ function createChromeMock() {
   };
 
   const scripting = {
-    executeScript: vi.fn(async () => [{ result: { removed: 1 } }]),
+    executeScript: vi.fn(async (_options: unknown) => [{ result: { removed: 1 } }]),
   };
 
   return {
@@ -48,6 +48,7 @@ describe('cdp attach recovery', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -61,6 +62,88 @@ describe('cdp attach recovery', () => {
     expect(result).toBe('ok');
     expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
     expect(scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it('跨扩展 iframe 阻止附加时，在顶层执行表达式且只写一次', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension'));
+    vi.stubGlobal('chrome', chrome);
+    vi.stubGlobal('__opencliProbeCount', 0);
+    // 实际运行注入函数，覆盖异步返回值与写入次数，不只检查 mock 参数。
+    scripting.executeScript.mockImplementation(async (options: any) => [{
+      frameId: 0, result: await options.func(...options.args),
+    }] as any);
+    const mod = await import('./cdp');
+    expect(await mod.evaluate(1, 'Promise.resolve(++globalThis.__opencliProbeCount)')).toBe(1);
+    expect((globalThis as any).__opencliProbeCount).toBe(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+    expect(scripting.executeScript).toHaveBeenCalledTimes(1);
+    expect(scripting.executeScript).toHaveBeenCalledWith(expect.objectContaining({ target: { tabId: 1, frameIds: [0] }, world: 'MAIN' }));
+  });
+
+  it('附加后权限检查拒绝命令时同样只注入一次', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.sendCommand.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension'));
+    scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { ok: true, value: '网页结果' } }] as any);
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    expect(await mod.evaluate(1, 'document.title')).toBe('网页结果');
+    expect(scripting.executeScript).toHaveBeenCalledTimes(1);
+  });
+
+  it('页面脚本抛出同名异常时绝不再次执行', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.sendCommand.mockResolvedValue({ exceptionDetails: { text: 'Cannot access a chrome-extension:// URL of different extension' } } as any);
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluate(1, 'throw new Error()')).rejects.toThrow('Cannot access a chrome-extension://');
+    expect(scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it.each(['Detached while handling command', 'CDP command Runtime.evaluate timed out', 'Inspected target navigated or closed'])(
+    '执行中断或超时不切换执行路径：%s', async message => {
+      const { chrome, debuggerApi, scripting } = createChromeMock();
+      debuggerApi.sendCommand.mockRejectedValue(new Error(message));
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./cdp');
+      await expect(mod.evaluate(1, '1')).rejects.toThrow(message);
+      expect(scripting.executeScript).not.toHaveBeenCalled();
+    },
+  );
+
+  it('标签已跳转到扩展页面时拒绝注入', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension'));
+    chrome.tabs.get.mockResolvedValueOnce({ id: 1, windowId: 1, url: 'https://x.com/home' })
+      .mockResolvedValue({ id: 1, windowId: 1, url: 'chrome-extension://other/page.html' });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluate(1, '1')).rejects.toThrow('SCRIPT_EVALUATION_FAILED:');
+    expect(scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it('注入脚本自身失败后保留不可重试标记，不切回调试器', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension'));
+    scripting.executeScript.mockImplementation(async (options: any) => [{ frameId: 0, result: await options.func(...options.args) }] as any);
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluate(1, 'throw new Error("Target closed")')).rejects.toThrow('SCRIPT_EVALUATION_FAILED: Target closed');
+    expect(scripting.executeScript).toHaveBeenCalledTimes(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('注入等待超时后不重放仍可能完成的操作', async () => {
+    vi.useFakeTimers();
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension'));
+    scripting.executeScript.mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    const pending = expect(mod.evaluate(1, 'Promise.resolve(1)', false, 100)).rejects.toThrow('SCRIPT_EVALUATION_FAILED: 顶层网页脚本等待超时');
+    await vi.advanceTimersByTimeAsync(101);
+    await pending;
+    expect(scripting.executeScript).toHaveBeenCalledTimes(1);
   });
 
   it('uses the default execution context for a frame when isolated worlds also exist', async () => {

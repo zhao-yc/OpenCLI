@@ -109,6 +109,51 @@ function isDebuggableUrl(url?: string): boolean {
   return url.startsWith('http://') || url.startsWith('https://') || url === 'about:blank' || url.startsWith('data:');
 }
 
+/** Chromium 在派发调试命令前拒绝跨扩展页面访问；只识别这一个明确的权限错误。 */
+function isForeignExtensionAccessError(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error))
+    .includes('Cannot access a chrome-extension:// URL of different extension');
+}
+
+/** 仅在顶层网页执行同一表达式，不读取其他扩展的 iframe，也不移除其界面。 */
+async function evaluateViaScripting(tabId: number, expression: string, timeoutMs: number): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url || !/^https?:\/\//.test(tab.url) || (tab.pendingUrl && !/^https?:\/\//.test(tab.pendingUrl))) {
+      throw new Error('顶层标签不是可执行脚本的网页');
+    }
+    console.warn(`[opencli] 跨扩展 iframe 阻止调试，使用顶层网页脚本执行（tab=${tabId}）`);
+    const injection = chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: 'MAIN',
+      // 用结果信封区分脚本抛错与传输错误；失败后绝不再次执行表达式。
+      func: async (source: string) => {
+        try {
+          return { ok: true as const, value: await (0, eval)(source) };
+        } catch (error) {
+          return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+      args: [expression],
+    });
+    const results = await Promise.race([
+      injection,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('顶层网页脚本等待超时，执行结果不明确')), timeoutMs);
+      }),
+    ]);
+    const result = results.find(item => item.frameId === 0)?.result;
+    if (!result || !result.ok) throw new Error(result?.error ?? '未收到顶层网页脚本执行结果');
+    return result.value;
+  } catch (error) {
+    // 注入可能已经执行。固定前缀由 background 映射为不可重试错误，防止写操作重放。
+    throw new Error(`SCRIPT_EVALUATION_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
   // Verify the tab URL is debuggable before attempting attach
   try {
@@ -164,6 +209,8 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
       break; // Success
     } catch (e: unknown) {
       lastError = e instanceof Error ? e.message : String(e);
+      // 权限拒绝不是暂时连接失败；交由顶层脚本路径处理，避免反复附加。
+      if (isForeignExtensionAccessError(e)) break;
       if (attempt < MAX_ATTACH_RETRIES) {
         console.warn(`[opencli] attach attempt ${attempt}/${MAX_ATTACH_RETRIES} failed: ${lastError}, retrying in ${RETRY_DELAY_MS}ms...`);
         await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
@@ -236,16 +283,24 @@ export async function evaluate(
   // attach retries; a debugger error mid-evaluate invalidates the attach
   // cache so the next attempt re-attaches.
   try {
-    await ensureAttached(tabId, aggressiveRetry);
-
-    const result = await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    }, timeoutMs) as {
+    let result: {
       result?: { type: string; value?: unknown; description?: string; subtype?: string };
       exceptionDetails?: { exception?: { description?: string }; text?: string };
     };
+    try {
+      await ensureAttached(tabId, aggressiveRetry);
+      result = await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      }, timeoutMs) as typeof result;
+    } catch (error) {
+      // Chromium 的 InitAgentHost/InitClientHost 在派发前做此权限检查，此时表达式尚未执行。
+      // 只处理浏览器 API 的拒绝，页面自身抛出的同名异常不能触发第二次执行。
+      if (!isForeignExtensionAccessError(error)) throw error;
+      attached.delete(tabId);
+      return await evaluateViaScripting(tabId, expression, timeoutMs);
+    }
 
     if (result.exceptionDetails) {
       const errMsg = result.exceptionDetails.exception?.description
